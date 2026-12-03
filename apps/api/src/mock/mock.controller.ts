@@ -5,15 +5,16 @@ import {
   Get,
   HttpCode,
   MessageEvent,
+  NotFoundException,
   Param,
   Post,
   Query,
   Sse,
 } from '@nestjs/common';
 import { interval, map, Observable, startWith } from 'rxjs';
-import { MockStore, Period, PERIODS } from './mock.store';
+import { MockStore } from './mock.store';
 
-// Contrato que a API real vai respeitar. Tudo aqui é provisório.
+// Contrato que a API real vai respeitar. Tudo aqui é provisório e fictício.
 @Controller()
 export class MockController {
   constructor(private readonly store: MockStore) {}
@@ -23,58 +24,55 @@ export class MockController {
     return { status: 'ok', mode: 'mock' };
   }
 
-  @Post('score-events')
+  /** Sinal de "estou jogando X". O jogador manda a cada ~30 s. */
+  @Post('heartbeats')
   @HttpCode(202)
-  createScoreEvent(
-    @Body() body: { eventId?: string; userId?: string; points?: number; communityIds?: string[] },
-  ) {
-    if (!body.eventId || !body.userId || !Number.isInteger(body.points)) {
-      throw new BadRequestException('eventId, userId e points (inteiro) são obrigatórios');
+  heartbeat(@Body() body: { userId?: string; gameId?: string }) {
+    if (!body.userId || !body.gameId) {
+      throw new BadRequestException('userId e gameId são obrigatórios');
     }
-    const scopes = ['global', ...(body.communityIds ?? []).map((id) => `community:${id}`)];
-    this.store.add(scopes, body.userId, body.points as number);
-    return { eventId: body.eventId, status: 'queued' };
+    if (!this.store.hasGame(body.gameId)) {
+      throw new NotFoundException(`jogo desconhecido: ${body.gameId}`);
+    }
+    this.store.heartbeat(body.userId, body.gameId);
+    return { status: 'accepted' };
   }
 
-  @Get('leaderboards/:scope/:period/top')
-  top(@Param('scope') scope: string, @Param('period') period: string, @Query('limit') limit = '10') {
-    const parsed = this.parsePeriod(period);
-    const size = Math.min(Math.max(Number(limit) || 10, 1), 100);
-    return { scope, period: parsed, entries: this.store.top(scope, parsed, size) };
+  @Get('games/ranking')
+  ranking(@Query('limit') limit = '10') {
+    return { entries: this.store.ranking(this.parseLimit(limit)) };
   }
 
-  @Get('leaderboards/:scope/:period/users/:userId')
-  userRank(@Param('scope') scope: string, @Param('period') period: string, @Param('userId') userId: string) {
-    const parsed = this.parsePeriod(period);
-    return { scope, period: parsed, userId, ...this.store.standing(scope, parsed, userId) };
-  }
-
-  @Sse('leaderboards/:scope/:period/stream')
-  stream(@Param('scope') scope: string, @Param('period') period: string): Observable<MessageEvent> {
-    const parsed = this.parsePeriod(period);
+  @Sse('games/ranking/stream')
+  stream(@Query('limit') limit = '10'): Observable<MessageEvent> {
+    const size = this.parseLimit(limit);
     return interval(1000).pipe(
       startWith(0),
-      map(() => ({ data: { scope, period: parsed, entries: this.store.top(scope, parsed, 10) } })),
+      map(() => ({ data: { entries: this.store.ranking(size) } })),
     );
   }
 
-  @Post('simulator/burst')
-  @HttpCode(202)
-  burst(@Body() body: { count?: number; communities?: number }) {
-    const count = Math.min(Math.max(Number(body.count) || 100, 1), 10000);
-    const communities = Math.min(Math.max(Number(body.communities) || 3, 0), 20);
-    for (let i = 0; i < count; i++) {
-      const userId = `u${Math.floor(Math.random() * 50)}`;
-      const community = communities ? [`c${1 + Math.floor(Math.random() * communities)}`] : [];
-      this.store.add(['global', ...community.map((id) => `community:${id}`)], userId, 1 + Math.floor(Math.random() * 100));
-    }
-    return { enqueued: count };
+  @Get('games/:gameId')
+  game(@Param('gameId') gameId: string) {
+    const detail = this.store.detail(gameId);
+    if (!detail) throw new NotFoundException(`jogo desconhecido: ${gameId}`);
+    return detail;
   }
 
-  private parsePeriod(period: string): Period {
-    if (!(PERIODS as readonly string[]).includes(period)) {
-      throw new BadRequestException(`period deve ser um de: ${PERIODS.join(', ')}`);
+  /** Simula jogadores entrando num jogo (só para testes). */
+  @Post('simulator/burst')
+  @HttpCode(202)
+  burst(@Body() body: { gameId?: string; count?: number }) {
+    const gameId = body.gameId ?? 'cs2';
+    if (!this.store.hasGame(gameId)) {
+      throw new NotFoundException(`jogo desconhecido: ${gameId}`);
     }
-    return period as Period;
+    const count = Math.min(Math.max(Number(body.count) || 100, 1), 100_000);
+    for (let i = 0; i < count; i++) this.store.heartbeat(`sim-${gameId}-${i}`, gameId);
+    return { simulated: count, gameId };
+  }
+
+  private parseLimit(limit: string): number {
+    return Math.min(Math.max(Number(limit) || 10, 1), 100);
   }
 }

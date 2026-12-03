@@ -1,8 +1,17 @@
-# Real-time Leaderboard
+# Real-time Leaderboard: jogos mais jogados agora
 
-Um sistema de **uma função só**: receber eventos de pontuação e manter rankings que qualquer pessoa consulta e vê mudar ao vivo. O objetivo do projeto é praticar **system design com escala em mente**: cada decisão abaixo foi pensada para crescer e está registrada com o motivo.
+Um ranking em tempo real de **jogos por número de jogadores ativos agora**, no estilo do Steam Charts:
 
-> **Status:** o desenho está fechado e a estrutura de pastas existe. A API hoje é um **mock em memória** que respeita o contrato final, para que o front e os testes de integração possam começar. A implementação real (Postgres, Redis e fila) entra por cima, módulo a módulo.
+```
+Mais jogados agora
+1. Counter-Strike 2     1.000.000
+2. Rust                   500.000
+3. Dota 2                 420.000
+```
+
+O projeto é um exercício de **system design com escala em mente**: cada decisão abaixo foi pensada para crescer e está registrada com o motivo.
+
+> **Status:** o desenho está fechado e a estrutura de pastas existe. A API hoje é um **mock em memória** (jogos e números fictícios) que respeita o contrato final, para que o front possa começar. A implementação real (Redis, jobs e Postgres) entra por cima, módulo a módulo.
 
 - **Back-end:** NestJS (controllers, services, repositories, mappers, DTOs)
 - **Front-end:** React + Vite
@@ -10,208 +19,228 @@ Um sistema de **uma função só**: receber eventos de pontuação e manter rank
 
 ---
 
-## 1. Requisitos e metas
+## 1. A ideia
+
+Cada jogador, enquanto joga, manda um sinal de "estou jogando o jogo X" a cada ~30 segundos (um *heartbeat*). O sistema guarda quem mandou sinal recentemente em cada jogo, conta quantos estão ativos e ordena os jogos pela contagem.
+
+Dois pontos tornam esse problema diferente de um ranking de pontos:
+
+| | Ranking de pontos | Jogadores ativos agora |
+|---|---|---|
+| O valor | Só sobe (acumula) | **Sobe e desce**: quem para de jogar deixa de contar |
+| Evento | "ganhou N pontos" | "estou aqui" (repetido a cada ~30 s) |
+| Dado | Permanente | **Efêmero**: expira sozinho |
+| Repetir o evento | Precisa de cuidado (contaria 2×) | Inofensivo (só renova o horário) |
+
+Como ninguém avisa que saiu (fechou o jogo, caiu a internet), **"ativo" significa "deu sinal nos últimos 60 segundos"**. Quem some deixa de contar sozinho.
+
+---
+
+## 2. Requisitos e metas
 
 **Funcionais**
-- Receber um evento de pontuação `(eventId, userId, points, communityIds?, occurredAt?)`.
-- Rankings por escopo (global ou comunidade) e por período (semanal, mensal, geral).
-- Consultar o top N e a posição de um usuário.
+- Receber o sinal de um jogador em um jogo.
+- Listar os jogos mais jogados agora (top N) e consultar um jogo (jogadores agora, posição, pico de 24 h).
 - Atualização ao vivo para quem está com o ranking aberto.
 
 **Metas de escala (alvos de projeto, ainda não medidos)**
 
 | Meta | Valor |
 |---|---|
-| Usuários | 10 milhões, 25% ativos por dia |
-| Eventos de pontuação | ~5 mil/s no pico |
-| Leituras de ranking | ~100 mil/s no pico |
-| Evento até o ranking | < 1 s (p99) |
+| Jogadores simultâneos (todos os jogos) | 3 milhões |
+| Jogos no catálogo | 5 mil |
+| Sinais (heartbeats) | ~100 mil/s (3 mi ÷ 30 s) |
+| Leituras do ranking | ~50 mil/s no pico |
+| Atraso entre o jogador entrar e a contagem | < 2 s |
 | Leitura do top N | < 20 ms |
-| Integridade | nenhum ponto perdido ou contado 2× |
 
 **Contas rápidas**
-- Eventos: ~12,5 mi/dia × ~100 B ≈ 1,2 GB/dia → particionar por mês.
-- Memória do ranking: ~100 B por membro de sorted set. Cada evento soma em `1 + 2 × (1 + k)` boards (geral, semanal e mensal, no global e em `k` comunidades). Com `k = 3`, são 9 escritas no Redis por evento.
-- Conclusão: a escrita é moderada e a **leitura e a amplificação de escrita** são o que pesa.
+- Memória: ~100 B por jogador ativo no Redis → 3 mi × 100 B ≈ 300 MB.
+- Um jogo grande (1 milhão de jogadores) é um único conjunto de 1 milhão de membros. Esse é o ponto quente do sistema.
+- O volume de escrita é o dobro do usual para um ranking, mas cada escrita é barata e **pode ser perdida sem dano**: o próximo sinal chega em 30 s.
 
 ---
 
-## 2. Whiteboards
+## 3. Whiteboards
 
-### 2.1 Visão geral
+### 3.1 Visão geral
 
 ```mermaid
 flowchart LR
-    P["Produtores"] -->|"POST /score-events<br/>202 Accepted"| API["API NestJS<br/>controller + service"]
-    API -->|"enfileira<br/>jobId = eventId"| Q[("Fila<br/>BullMQ")]
-    Q -->|"consome"| W["Worker<br/>idempotente"]
-    W -->|"1 INSERT ON CONFLICT"| PG[("Postgres<br/>fonte da verdade")]
-    W -->|"2 Lua: SET NX + ZINCRBY"| R[("Redis<br/>sorted sets")]
-    W -->|"3 PUBLISH"| R
-    R -.->|"Pub/Sub"| S["Stream service<br/>agrupa por intervalo"]
+    J["Jogadores<br/>(clientes de jogo)"] -->|"POST /heartbeats<br/>a cada 30 s"| API["API NestJS<br/>controller + service"]
+    API -->|"ZADD players:gameId<br/>agora userId"| R[("Redis")]
+    JOB["Job de contagem<br/>a cada 1 s"] -->|"1 remove expirados<br/>2 conta ativos"| R
+    JOB -->|"3 ZADD ranking:now<br/>contagem jogo"| R
+    JOB -.->|"a cada minuto"| PG[("Postgres<br/>catálogo + amostras")]
+    R -->|"ZREVRANGE ranking:now"| S["Stream service<br/>1 leitura/s por instância"]
     S -->|"SSE: top N"| C["Cliente React"]
-    C -->|"GET top / posição"| RA["API de leitura"]
-    RA -->|"ZREVRANGE / ZREVRANK"| R
-    PG -.->|"rebuild por replay"| R
+    C -->|"GET /games/ranking"| RA["API de leitura"]
+    RA --> R
 ```
 
-Escrita à esquerda, leitura embaixo. O Redis é o único lugar que a leitura toca. O Postgres só é lido para reconstruir o ranking.
+Não há fila no caminho do sinal: o `ZADD` é barato, idempotente e pode ser perdido sem prejuízo, então a API escreve direto no Redis (veja a decisão 4).
 
-### 2.2 Caminho de escrita
+### 3.2 O sinal de um jogador
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant P as Produtor
+    participant J as Jogador
     participant A as API
-    participant Q as Fila
-    participant W as Worker
-    participant PG as Postgres
     participant R as Redis
-    P->>A: POST /score-events
-    A->>Q: add(job, jobId = eventId)
-    A-->>P: 202 queued
-    Q->>W: entrega o job (pelo menos 1 vez)
-    W->>PG: INSERT ... ON CONFLICT DO NOTHING
-    W->>R: EVAL Lua (SET NX dedupe + ZINCRBY nos boards)
-    R-->>W: 1 aplicou / 0 duplicado
-    W->>R: PUBLISH boards atualizados
+    J->>A: POST /heartbeats (userId, gameId)
+    A->>A: valida o DTO e o jogo
+    A->>R: ZADD players:cs2 agora userId
+    A-->>J: 202 Accepted
+    Note over J,R: 30 s depois, o mesmo sinal chega de novo e só renova o horário
 ```
 
-A API responde `202` assim que o evento entra na fila. Ela não toca em ranking, então a latência de ingestão não depende do Redis nem do Postgres.
+Repetir o sinal não acumula nada: o `ZADD` sobrescreve o horário do mesmo jogador.
 
-### 2.3 Falhas e idempotência
+### 3.3 Contar quem está ativo
 
 ```mermaid
 flowchart TD
-    A["Job entregue ao worker"] --> B["1 INSERT no Postgres<br/>(idempotente)"]
-    B -->|"falhou"| RT["job volta à fila"]
-    B -->|"inseriu ou já existia"| C["2 Script Lua no Redis<br/>SET NX dedupe + ZINCRBY"]
-    C -->|"falhou ou crash"| RT
-    C -->|"retornou 1"| E["3 PUBLISH"]
-    C -->|"retornou 0 (duplicado)"| E
-    E -->|"falhou"| RT
-    E --> F["job concluído"]
-    RT --> A
+    T["Tick a cada 1 s"] --> L["Pega o lock<br/>SET NX EX (só uma instância conta)"]
+    L -->|"não pegou"| X["outra instância conta"]
+    L -->|"pegou"| G["Para cada jogo do catálogo"]
+    G --> E["ZREMRANGEBYSCORE players:game<br/>0 até agora menos 60 s"]
+    E --> C["ZCARD players:game"]
+    C --> W["ZADD ranking:now<br/>contagem jogo"]
+    W --> P["atualiza o pico<br/>do dia se maior"]
 ```
 
-Cada passo é seguro de repetir, então a regra é simples: **se qualquer coisa falhar, o job inteiro volta à fila.** Um crash entre o passo 1 e o 2 não perde o ponto, porque a reentrega repete o passo 1 (sem efeito) e executa o 2. Um crash depois do 2 não duplica, porque o `SET NX` no Redis recusa a segunda soma.
+A limpeza é explícita porque o Redis expira chaves, mas **não expira membros de dentro de um sorted set**. Tudo é enviado em um pipeline: para 5 mil jogos, são ~10 mil comandos por segundo, bem abaixo do que um nó aguenta.
 
-### 2.4 Tempo real sem tempestade
+### 3.4 Como os dados moram no Redis
+
+```mermaid
+flowchart TB
+    subgraph Presenca["Quem está ativo (um conjunto por jogo)"]
+        P1["players:cs2<br/>u9 → 1733130001<br/>u14 → 1733130020<br/>..."]
+        P2["players:rust<br/>u3 → 1733130012<br/>..."]
+    end
+    subgraph Ranking["Ranking dos jogos"]
+        R1["ranking:now<br/>cs2 → 1.000.000<br/>rust → 500.000<br/>dota2 → 420.000"]
+    end
+    Presenca -->|"job conta e grava"| Ranking
+```
+
+- `players:{gameId}`: sorted set com `membro = userId` e `score = horário do último sinal`.
+- `ranking:now`: sorted set com `membro = gameId` e `score = jogadores ativos`.
+
+### 3.5 Tempo real
 
 ```mermaid
 sequenceDiagram
     participant C as Cliente
     participant S as Stream service
     participant R as Redis
-    C->>S: GET /stream (SSE)
-    S->>R: ZREVRANGE (snapshot inicial)
-    S-->>C: evento com o top N
-    loop a cada intervalo (ex.: 1 s)
-        R-->>S: Pub/Sub marca boards como alterados
-        S->>R: ZREVRANGE só nos boards alterados
-        S-->>C: novo top N
+    C->>S: GET /games/ranking/stream (SSE)
+    S-->>C: top N atual
+    loop a cada 1 s (uma leitura por instância)
+        S->>R: ZREVRANGE ranking:now
+        S-->>C: top N (para todos os clientes da instância)
     end
 ```
 
-Em vez de uma mensagem por pontuação para cada inscrito (atualizações/s × inscritos), o servidor agrupa as mudanças e envia no máximo um snapshot por board por intervalo (inscritos / intervalo).
+O ranking muda a cada segundo de qualquer forma, então não há ganho em avisar por Pub/Sub: cada instância lê o Redis uma vez por segundo e divide o resultado entre todos os seus clientes conectados. O custo é **proporcional às instâncias**, e não aos espectadores.
 
-### 2.5 Como o ranking mora no Redis
-
-```mermaid
-flowchart TB
-    E["1 evento<br/>user ana, 10 pts, comunidades c1 e c2"] --> G
-    E --> C1
-    E --> C2
-    subgraph G["escopo global"]
-        G1["lb:global:weekly:2026-W49"]
-        G2["lb:global:monthly:2026-12"]
-        G3["lb:global:all-time:all"]
-    end
-    subgraph C1["escopo community:c1"]
-        A1["lb:community:c1:weekly:2026-W49"]
-        A2["lb:community:c1:monthly:2026-12"]
-        A3["lb:community:c1:all-time:all"]
-    end
-    subgraph C2["escopo community:c2"]
-        B1["lb:community:c2:weekly:2026-W49"]
-        B2["lb:community:c2:monthly:2026-12"]
-        B3["lb:community:c2:all-time:all"]
-    end
-```
-
-Cada chave é um **sorted set** (`membro = userId`, `score = pontos`). O período está no nome da chave: quando a semana vira, uma chave nova começa a receber, e a antiga ganha `EXPIRE` depois do snapshot. Não existe operação de "zerar o ranking".
-
-### 2.6 Evolução: board gigante fatiado
+### 3.6 Escala: o jogo gigante
 
 ```mermaid
 flowchart LR
-    subgraph H["Hoje: um sorted set"]
-        W1["Workers"] ==>|"100% das escritas"| N1["Nó A<br/>lb:global:weekly"]
-        N2["Nó B ocioso"]
-        N3["Nó C ocioso"]
+    subgraph H["Hoje: um conjunto por jogo"]
+        A1["players:cs2<br/>1.000.000 membros<br/>(um único nó)"]
     end
     subgraph F["Evolução: fatiado por hash"]
-        W2["Workers"] -->|"hash(user) % 3"| S0["Nó A: shard s0"]
-        W2 --> S1["Nó B: shard s1"]
-        W2 --> S2["Nó C: shard s2"]
+        B0["players:cs2:s0"]
+        B1["players:cs2:s1"]
+        B2["players:cs2:s2"]
+        B3["players:cs2:s3"]
+    end
+    subgraph HL["Alternativa: HyperLogLog"]
+        C1["hll:cs2:minuto<br/>~12 KB por janela"]
     end
 ```
 
-Um sorted set vive em um nó só, então um board global com milhões de membros concentra todas as escritas ali. Fatiar por hash resolve a escrita, mas move o custo para a leitura: o top N mescla o top N de cada shard, e a posição exata de um usuário vira a soma de `ZCOUNT` nos shards. Só vale a complexidade depois que o teste de carga mostrar o nó quente.
+- **Fatiar** (`hash(userId) % N`): divide a escrita e a limpeza entre nós. A contagem passa a ser a soma de `ZCARD` dos shards.
+- **HyperLogLog**: memória fixa (~12 KB por jogo por minuto), erro de ~1%, e a contagem ativa é a união das últimas janelas de 1 minuto. Em troca, **não dá para listar quem está jogando**, e a contagem arredonda.
+
+Qualquer uma das duas só entra depois que o teste de carga mostrar o gargalo.
+
+### 3.7 Falhas
+
+```mermaid
+flowchart TD
+    F1["Redis perde todos os dados"] --> R1["ranking zerado"]
+    R1 --> R2["cada jogador reaparece<br/>no próximo sinal (até 30 s)"]
+    R2 --> R3["o ranking se refaz sozinho"]
+    F2["Job de contagem para"] --> S1["ranking congela<br/>(números ficam velhos)"]
+    S1 --> S2["outra instância pega o lock<br/>e retoma"]
+    F3["Instância da API cai"] --> T1["SSE reconecta sozinho<br/>em outra instância"]
+```
+
+Como o estado é efêmero e os jogadores o reconstroem com o próximo sinal, **perder o Redis não é catastrófico**: o sistema se recupera em até um intervalo de sinal.
 
 ---
 
-## 3. Decisões técnicas
+## 4. Decisões técnicas
 
 | # | Decisão | Alternativas consideradas | Por quê |
 |---|---|---|---|
-| 1 | **Postgres é a fonte da verdade; Redis é derivado** | Só Redis | O Redis pode perder dados. Com o log de eventos no Postgres, qualquer ranking é reconstruível por replay. |
-| 2 | **Redis sorted sets para o ranking** | `ORDER BY` + `SUM` no Postgres | `ZINCRBY`, `ZREVRANGE` e `ZREVRANK` custam O(log N). O `SUM` sobre milhões de linhas não cabe na meta de 20 ms. |
-| 3 | **Fila de tarefas BullMQ (Redis)** | Kafka/Redpanda, RabbitMQ, SQS | O requisito é "aplicar este evento, com retentativa", sem replay longo nem ordem por usuário. BullMQ já roda no mesmo Redis e sobe com um container. Kafka entra se surgirem replay longo, vários consumidores ou vazão acima do Redis. |
-| 4 | **Idempotência em dois passos** (Postgres `ON CONFLICT DO NOTHING` + Redis Lua `SET NX` e `ZINCRBY` atômicos) | Só chave única no Postgres | Só o Postgres perde um ponto se o worker cair entre gravar e pontuar. Com os dois passos idempotentes, repetir o job inteiro é sempre seguro. |
-| 5 | **SSE para o tempo real** | WebSocket, long polling | O fluxo é só servidor → cliente. SSE é HTTP puro, reconecta sozinho e passa por proxies. WebSocket só compensa se o cliente também enviar mensagens frequentes. |
-| 6 | **Pub/Sub do Redis + envio agrupado por intervalo** | Uma mensagem por pontuação | Reduz as mensagens de `atualizações × inscritos` para `inscritos / intervalo`. |
-| 7 | **Janela do período na chave do Redis** | Job que zera o board | Elimina uma classe inteira de bugs de virada de período. |
-| 8 | **Janelas em UTC, semana ISO 8601** | Fuso local | Evita ambiguidade entre servidores e regiões. |
-| 9 | **A API responde 202 e não toca no ranking** | Gravar síncrono | Isola a ingestão da latência dos bancos e permite absorver picos na fila. |
-| 10 | **Sem ORM: SQL direto com `pg` nos repositories** | TypeORM, Prisma | Poucas tabelas e queries simples. O SQL explícito deixa visível o que cada repository faz. |
-| 11 | **Um sorted set por board até medir** | Fatiar desde o início | Otimizar antes de medir complica leitura e posição exata sem evidência. |
-| 12 | **Yarn workspaces (monorepo)** | Repositórios separados | Contrato e tipos próximos, uma instalação, um lugar para rodar tudo. |
+| 1 | **Sorted set por jogo, com o horário do último sinal como score** | Chave com TTL por jogador; HyperLogLog | Permite expirar por faixa de tempo, contar com `ZCARD` e listar quem está jogando. Uma chave por jogador com TTL gera milhões de chaves e é caro de contar. |
+| 2 | **Heartbeat a cada 30 s e janela de 60 s** | Janelas menores | Tolera um sinal perdido sem derrubar o jogador da contagem. Janela menor deixa a contagem mais "ao vivo", mas oscila mais. |
+| 3 | **Contagem por job periódico (1 s)** | Recontar a cada sinal | Recontar a cada sinal multiplicaria a escrita por ~100 mil/s. O job limita o custo ao tamanho do catálogo, não ao número de jogadores. |
+| 4 | **Sem fila no caminho do sinal** (a API escreve direto no Redis) | BullMQ, Kafka | O `ZADD` é idempotente, barato e pode ser perdido sem dano (o próximo vem em 30 s). Uma fila só acrescentaria latência e custo. Ela voltaria se o sinal passasse a disparar efeitos que não podem se perder. |
+| 5 | **Ranking em um sorted set `ranking:now`** | Ordenar na leitura | `ZREVRANGE` entrega o top N em O(log N + N) e atende a meta de 20 ms. |
+| 6 | **SSE com leitura única por instância a cada segundo** | WebSocket, Pub/Sub, long polling | O fluxo é só servidor → cliente. Como o ranking muda a cada segundo, avisar por Pub/Sub não traz ganho, e o custo no Redis fica proporcional às instâncias. |
+| 7 | **Lock no Redis para o job de contagem** (`SET NX EX`) | Uma instância dedicada | Evita contar em dobro com várias instâncias da API, sem precisar de um processo à parte. |
+| 8 | **Postgres só para catálogo e amostras** | Postgres como fonte da verdade | O estado de presença é efêmero e se refaz sozinho. O Postgres guarda os jogos e a contagem por minuto (para o pico de 24 h e gráficos). |
+| 9 | **Contar todos os jogos a cada tick** | Só os jogos "sujos" | O catálogo é limitado (~5 mil) e o pipeline é barato. A otimização por jogos alterados fica para quando medir. |
+| 10 | **Sem ORM: SQL direto com `pg`** | TypeORM, Prisma | Poucas tabelas e queries simples. O SQL explícito deixa visível o que cada repository faz. |
+| 11 | **Yarn workspaces (monorepo)** | Repositórios separados | Contrato e tipos próximos, uma instalação, um lugar para rodar tudo. |
 
 **Limitações conhecidas (a evoluir)**
-- **Empate:** o Redis desempata por ordem lexicográfica do `userId`. Um desempate por "quem chegou primeiro" exige um score composto.
-- **Tempo real:** o stream envia o snapshot do top N, não um diff.
-- **Redis Cluster:** o script Lua usa várias chaves, que precisam estar no mesmo slot (hash tags) ou ser divididas por nó.
-- **Backpressure:** a API ainda não devolve `429` quando a fila acumula.
-- **Reconciliação:** falta um job que compare uma amostra do Redis com o Postgres.
+- **Autenticação:** qualquer um pode mandar sinal em nome de qualquer jogador. Falta validar quem envia.
+- **Jogo muito grande:** um conjunto único com 1 milhão de membros concentra a escrita e a limpeza em um nó (veja o whiteboard 3.6).
+- **Redis Cluster:** o lock e o ranking precisam estar de acordo com o particionamento de chaves.
+- **Precisão:** a contagem tem até 1 a 2 s de atraso e a janela de 60 s faz o número cair com atraso quando muita gente sai ao mesmo tempo.
+- **Um jogador em dois jogos:** conta nos dois.
 
 ---
 
-## 4. Estrutura do código
+## 5. Estrutura do código
 
 O back-end segue camadas explícitas dentro de cada módulo:
 
 ```
 apps/
   api/
-    db/                          # migrações SQL
+    db/                          # migrações SQL (catálogo e amostras)
     src/
       config/                    # configuração tipada (env)
       infra/
         database/                # pool do Postgres
         redis/                   # cliente do Redis
       modules/
-        leaderboard/
-          controllers/           # HTTP: validam entrada e devolvem DTOs
-          services/              # regras de negócio
-          repositories/          # acesso a dados (Redis)
-          mappers/               # entidade <-> DTO <-> linha de banco
+        heartbeats/              # recebe o sinal "estou jogando X"
+          controllers/           # HTTP: valida a entrada e devolve DTOs
+          services/              # regras do caso de uso
+          repositories/          # acesso ao Redis (players:{gameId})
+          mappers/               # DTO <-> entidade
           dtos/                  # contratos de entrada e saída
-        score-events/
+        leaderboard/             # ranking dos jogos
+          controllers/           # GET ranking e SSE
+          services/              # top N e stream
+          repositories/          # acesso a ranking:now e às amostras
+          mappers/
+          dtos/
+          jobs/                  # job de contagem a cada segundo
+        games/                   # catálogo de jogos
           controllers/
           services/
-          repositories/          # acesso a dados (Postgres)
+          repositories/          # acesso ao Postgres
           mappers/
           dtos/
       mock/                      # API mock provisória (será removida)
@@ -223,38 +252,40 @@ apps/
 ```
 
 **Regras de cada camada**
-- **Controller:** só HTTP. Valida a entrada (DTO) e chama o service. Não tem regra de negócio.
-- **Service:** orquestra o caso de uso. Não conhece HTTP nem SQL.
-- **Repository:** único lugar que fala com Postgres ou Redis.
-- **Mapper:** converte entre DTO, entidade de domínio e linha de banco, para que nenhuma camada vaze o formato da outra.
+- **Controller:** só HTTP. Valida a entrada (DTO) e chama o service. Sem regra de negócio.
+- **Service:** orquestra o caso de uso. Não conhece HTTP nem Redis.
+- **Repository:** único lugar que fala com Redis ou Postgres.
+- **Mapper:** converte entre DTO, entidade de domínio e formato de armazenamento, para nenhuma camada vazar o formato da outra.
 - **DTO:** contrato público. Classes com validação na entrada, tipos simples na saída.
+- **Job:** tarefa agendada. Usa services e repositories e não expõe HTTP.
 
 ---
 
-## 5. Contrato da API
+## 6. Contrato da API
 
-Prefixo `/api`. O escopo é `global` ou `community:<id>`; o período é `weekly`, `monthly` ou `all-time`.
+Prefixo `/api`. Os jogos e números da API mock são **fictícios**.
 
 | Método | Rota | Descrição |
 |---|---|---|
-| `POST` | `/score-events` | Registra um evento. Responde `202` com `{ eventId, status: "queued" }`. |
-| `GET` | `/leaderboards/:scope/:period/top?limit=10` | Top N do board. |
-| `GET` | `/leaderboards/:scope/:period/users/:userId` | Posição e pontuação de um usuário. |
-| `GET` | `/leaderboards/:scope/:period/stream` | SSE com o top N atualizado. |
-| `POST` | `/simulator/burst` | Gera uma rajada de eventos aleatórios (só para testes). |
+| `POST` | `/heartbeats` | Sinal `{ userId, gameId }`. Responde `202`. |
+| `GET` | `/games/ranking?limit=10` | Jogos mais jogados agora: `{ entries: [{ rank, gameId, name, players }] }`. |
+| `GET` | `/games/ranking/stream` | SSE com o top N atualizado a cada segundo. |
+| `GET` | `/games/:gameId` | Um jogo: jogadores agora, posição e pico de 24 h. |
+| `POST` | `/simulator/burst` | Simula jogadores entrando em um jogo `{ gameId, count }` (só para testes). |
 | `GET` | `/health` | Estado do serviço. |
 
 ```bash
-curl -X POST localhost:3100/api/score-events \
+curl -X POST localhost:3100/api/heartbeats \
   -H 'content-type: application/json' \
-  -d '{"eventId":"e1","userId":"ana","points":50,"communityIds":["c1"]}'
+  -d '{"userId":"u9","gameId":"cs2"}'
 
-curl "localhost:3100/api/leaderboards/global/weekly/top?limit=5"
+curl "localhost:3100/api/games/ranking?limit=5"
+curl localhost:3100/api/games/cs2
 ```
 
 ---
 
-## 6. Como rodar
+## 7. Como rodar
 
 Requisitos: Node 22+ e Yarn 1.
 
@@ -272,15 +303,16 @@ yarn infra:up    # Postgres em 5433 e Redis em 6380
 
 ---
 
-## 7. Roteiro
+## 8. Roteiro
 
 - [x] Desenho do sistema e decisões
 - [x] Estrutura de pastas e API mock com o contrato final
-- [ ] Postgres: tabela `score_events` e repository
-- [ ] Redis: sorted sets, script Lua e repository
-- [ ] Fila e worker idempotente
-- [ ] Stream SSE com envio agrupado
-- [ ] Interface React (ranking, seletor de board, simulador)
+- [ ] Redis: `players:{gameId}` e o repository de heartbeats
+- [ ] Job de contagem com lock e pipeline
+- [ ] Ranking `ranking:now` e endpoints de leitura
+- [ ] Stream SSE com leitura única por instância
+- [ ] Postgres: catálogo de jogos e amostras por minuto (pico de 24 h)
+- [ ] Interface React (ranking ao vivo, detalhe do jogo, simulador)
 - [ ] Teste de carga (k6) e calibragem das metas
-- [ ] Falhas induzidas (derrubar Redis e worker, reenviar lote)
-- [ ] Board global fatiado em shards
+- [ ] Falhas induzidas (derrubar Redis e job, reiniciar instâncias)
+- [ ] Jogo gigante: fatiar o conjunto ou usar HyperLogLog
