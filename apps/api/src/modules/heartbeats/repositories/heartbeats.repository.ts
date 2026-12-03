@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import Redis from 'ioredis';
+import { ACTIVE_GAMES_KEY, playersKey } from '../../../infra/redis/redis-keys';
 import { REDIS_CLIENT } from '../../../infra/redis/redis.constants';
 import { Heartbeat } from '../entities/heartbeat.entity';
 
@@ -9,10 +10,12 @@ export class HeartbeatsRepository {
 
   async touchMany(heartbeats: Heartbeat[]): Promise<void> {
     const pipeline = this.redis.pipeline();
+    const groups = this.groupByGame(heartbeats);
 
-    for (const [gameId, scoreMembers] of this.groupByGame(heartbeats)) {
-      pipeline.zadd(this.playersKey(gameId), ...scoreMembers);
+    for (const [gameId, scoreMembers] of groups) {
+      pipeline.zadd(playersKey(gameId), ...scoreMembers);
     }
+    pipeline.sadd(ACTIVE_GAMES_KEY, ...groups.keys());
 
     const results = await pipeline.exec();
     const failure = results?.find(([error]) => error)?.[0];
@@ -27,9 +30,5 @@ export class HeartbeatsRepository {
       groups.set(gameId, scoreMembers);
     }
     return groups;
-  }
-
-  private playersKey(gameId: string): string {
-    return `players:${gameId}`;
   }
 }
