@@ -1,0 +1,14 @@
+{
+  "name": "real-time-leaderboard",
+  "private": true,
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "infra:up": "docker compose up -d",
+    "infra:down": "docker compose down",
+    "dev:api": "yarn workspace @leaderboard/api dev",
+    "dev:web": "yarn workspace @leaderboard/web dev",
+    "build": "yarn workspaces run build"
+  }
+}
