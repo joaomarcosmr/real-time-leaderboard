@@ -1,7 +1,20 @@
 import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+import { configuration } from './config/configuration';
+import { DatabaseModule } from './infra/database/database.module';
+import { RedisModule } from './infra/redis/redis.module';
+import { GamesModule } from './modules/games/games.module';
+import { HeartbeatsModule } from './modules/heartbeats/heartbeats.module';
 import { MockModule } from './mock/mock.module';
 
-// Enquanto a implementação real não existe, o app só sobe a API mock.
-// Ao implementar os módulos em src/modules, troque MockModule por eles.
-@Module({ imports: [MockModule] })
+@Module({
+  imports: [
+    ConfigModule.forRoot({ isGlobal: true, load: [configuration] }),
+    DatabaseModule,
+    RedisModule,
+    GamesModule,
+    HeartbeatsModule,
+    MockModule,
+  ],
+})
 export class AppModule {}

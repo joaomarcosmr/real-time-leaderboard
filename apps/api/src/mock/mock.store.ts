@@ -1,6 +1,5 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 
-/** Janela de atividade: quem não manda sinal há mais que isso deixa de contar. */
 const ACTIVE_WINDOW_MS = 60_000;
 
 export interface RankingEntry {
@@ -17,7 +16,7 @@ export interface GameDetail extends RankingEntry {
 interface Game {
   gameId: string;
   name: string;
-  base: number; // jogadores "de fundo" que oscilam sozinhos (nomes e números fictícios)
+  base: number;
   peak: number;
 }
 
@@ -34,10 +33,6 @@ const SEED: Array<Pick<Game, 'gameId' | 'name' | 'base'>> = [
   { gameId: 'pal', name: 'Palworld', base: 30_000 },
 ];
 
-/**
- * Imita o comportamento do sistema real: o sinal de um jogador só aparece na
- * contagem no próximo "tick" de 1 s, e quem para de mandar sinal expira.
- */
 @Injectable()
 export class MockStore implements OnModuleInit, OnModuleDestroy {
   private readonly games = new Map<string, Game>();

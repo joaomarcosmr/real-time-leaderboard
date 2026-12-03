@@ -1,4 +1,3 @@
-// Casca vazia: a interface do leaderboard será construída em components/, hooks/ e api/.
 export function App() {
   return (
     <main>

@@ -48,7 +48,7 @@ Como ninguém avisa que saiu (fechou o jogo, caiu a internet), **"ativo" signifi
 | Meta | Valor |
 |---|---|
 | Jogadores simultâneos (todos os jogos) | 3 milhões |
-| Jogos no catálogo | 5 mil |
+| Jogos no catálogo | 150 mil (escala Steam) |
 | Sinais (heartbeats) | ~100 mil/s (3 mi ÷ 30 s) |
 | Leituras do ranking | ~50 mil/s no pico |
 | Atraso entre o jogador entrar e a contagem | < 2 s |
@@ -88,9 +88,9 @@ sequenceDiagram
     participant J as Jogador
     participant A as API
     participant R as Redis
-    J->>A: POST /heartbeats (userId, gameId)
-    A->>A: valida o DTO e o jogo
-    A->>R: ZADD players:cs2 agora userId
+    J->>A: POST /heartbeats (lote de userId + gameId)
+    A->>A: valida o DTO
+    A->>R: pipeline: um ZADD por jogo com todos os jogadores do lote
     A-->>J: 202 Accepted
     Note over J,R: 30 s depois, o mesmo sinal chega de novo e só renova o horário
 ```
@@ -103,14 +103,14 @@ Repetir o sinal não acumula nada: o `ZADD` sobrescreve o horário do mesmo joga
 flowchart TD
     T["Tick a cada 1 s"] --> L["Pega o lock<br/>SET NX EX (só uma instância conta)"]
     L -->|"não pegou"| X["outra instância conta"]
-    L -->|"pegou"| G["Para cada jogo do catálogo"]
+    L -->|"pegou"| G["Para cada jogo ativo<br/>(conjunto games:active)"]
     G --> E["ZREMRANGEBYSCORE players:game<br/>0 até agora menos 60 s"]
     E --> C["ZCARD players:game"]
     C --> W["ZADD ranking:now<br/>contagem jogo"]
     W --> P["atualiza o pico<br/>do dia se maior"]
 ```
 
-A limpeza é explícita porque o Redis expira chaves, mas **não expira membros de dentro de um sorted set**. Tudo é enviado em um pipeline: para 5 mil jogos, são ~10 mil comandos por segundo, bem abaixo do que um nó aguenta.
+A limpeza é explícita porque o Redis expira chaves, mas **não expira membros de dentro de um sorted set**. Tudo é enviado em um pipeline. Como só os jogos ativos entram na contagem, o custo acompanha os jogos que têm gente jogando, e não o tamanho do catálogo.
 
 ### 3.4 Como os dados moram no Redis
 
@@ -191,18 +191,24 @@ Como o estado é efêmero e os jogadores o reconstroem com o próximo sinal, **p
 |---|---|---|---|
 | 1 | **Sorted set por jogo, com o horário do último sinal como score** | Chave com TTL por jogador; HyperLogLog | Permite expirar por faixa de tempo, contar com `ZCARD` e listar quem está jogando. Uma chave por jogador com TTL gera milhões de chaves e é caro de contar. |
 | 2 | **Heartbeat a cada 30 s e janela de 60 s** | Janelas menores | Tolera um sinal perdido sem derrubar o jogador da contagem. Janela menor deixa a contagem mais "ao vivo", mas oscila mais. |
-| 3 | **Contagem por job periódico (1 s)** | Recontar a cada sinal | Recontar a cada sinal multiplicaria a escrita por ~100 mil/s. O job limita o custo ao tamanho do catálogo, não ao número de jogadores. |
+| 3 | **Contagem por job periódico (1 s)** | Recontar a cada sinal | Recontar a cada sinal multiplicaria a escrita por ~100 mil/s. O job limita o custo ao número de jogos ativos, não ao número de jogadores. |
 | 4 | **Sem fila no caminho do sinal** (a API escreve direto no Redis) | BullMQ, Kafka | O `ZADD` é idempotente, barato e pode ser perdido sem dano (o próximo vem em 30 s). Uma fila só acrescentaria latência e custo. Ela voltaria se o sinal passasse a disparar efeitos que não podem se perder. |
 | 5 | **Ranking em um sorted set `ranking:now`** | Ordenar na leitura | `ZREVRANGE` entrega o top N em O(log N + N) e atende a meta de 20 ms. |
 | 6 | **SSE com leitura única por instância a cada segundo** | WebSocket, Pub/Sub, long polling | O fluxo é só servidor → cliente. Como o ranking muda a cada segundo, avisar por Pub/Sub não traz ganho, e o custo no Redis fica proporcional às instâncias. |
 | 7 | **Lock no Redis para o job de contagem** (`SET NX EX`) | Uma instância dedicada | Evita contar em dobro com várias instâncias da API, sem precisar de um processo à parte. |
 | 8 | **Postgres só para catálogo e amostras** | Postgres como fonte da verdade | O estado de presença é efêmero e se refaz sozinho. O Postgres guarda os jogos e a contagem por minuto (para o pico de 24 h e gráficos). |
-| 9 | **Contar todos os jogos a cada tick** | Só os jogos "sujos" | O catálogo é limitado (~5 mil) e o pipeline é barato. A otimização por jogos alterados fica para quando medir. |
+| 9 | **O job conta só os jogos ativos** (conjunto `games:active`, preenchido pelos heartbeats) | Contar todo o catálogo a cada tick | Com 150 mil jogos, contar todos a cada segundo seriam ~300 mil comandos por segundo, e a maioria dos jogos tem 0 a 10 jogadores. Só os ativos entram, e quem chega a zero sai do conjunto e do ranking. |
 | 10 | **Sem ORM: SQL direto com `pg`** | TypeORM, Prisma | Poucas tabelas e queries simples. O SQL explícito deixa visível o que cada repository faz. |
 | 11 | **Yarn workspaces (monorepo)** | Repositórios separados | Contrato e tipos próximos, uma instalação, um lugar para rodar tudo. |
+| 12 | **Sinais em lote (até 1000 por requisição) e um `ZADD` por jogo em `pipeline`** | Uma requisição por sinal | Reduz as idas ao Redis de uma por jogador para uma por jogo do lote. Um servidor de jogo manda os sinais de todos os seus jogadores de uma vez. |
+| 13 | **Só os IDs dos jogos em memória, com refresh incremental** (cursor por `updated_at` + `game_id`, páginas de 5 mil, margem de 5 s) | Consultar o banco por sinal; guardar o catálogo inteiro; checar no Redis | Validar um lote custa uma consulta num `Set` por jogo distinto, sem I/O. Medido com 150 mil jogos: carga inicial em 1,3 s, ~66 MB a mais de memória, e o refresh seguinte não relê nada. O nome do jogo fica no Postgres. Para a casa dos milhões, a saída é `SMISMEMBER` no Redis (uma chamada por lote) ou um filtro de Bloom. |
+| 15 | **`GET /games` paginado por cursor (`game_id`) e com busca por prefixo, direto do Postgres** | Devolver a lista inteira da memória | Com 150 mil jogos a lista não cabe numa resposta. Índices em `game_id` e em `lower(name)` mantêm a página em ~2 ms e a busca em ~20 ms. |
+| 14 | **Lote parcial: aceita os jogos conhecidos e devolve os desconhecidos em `rejectedGameIds`** | Rejeitar o lote inteiro | Um `gameId` errado não derruba 999 sinais válidos, e o erro continua visível. Se nenhum jogo do lote existir, responde `422`. |
 
 **Limitações conhecidas (a evoluir)**
-- **Autenticação:** qualquer um pode mandar sinal em nome de qualquer jogador. Falta validar quem envia.
+- **Autenticação:** qualquer um pode mandar sinal em nome de qualquer jogador e cadastrar jogos. Falta validar quem envia.
+- **Catálogo entre instâncias:** um jogo criado em uma instância aparece nas outras em até o intervalo de renovação (30 s). Uma invalidação por Pub/Sub encurtaria isso.
+- **Remoção de jogos:** o refresh incremental só enxerga criações e alterações. Para remover, seria preciso um campo `deleted_at` (tombstone).
 - **Jogo muito grande:** um conjunto único com 1 milhão de membros concentra a escrita e a limpeza em um nó (veja o whiteboard 3.6).
 - **Redis Cluster:** o lock e o ranking precisam estar de acordo com o particionamento de chaves.
 - **Precisão:** a contagem tem até 1 a 2 s de atraso e a janela de 60 s faz o número cair com atraso quando muita gente sai ao mesmo tempo.
@@ -267,7 +273,9 @@ Prefixo `/api`. Os jogos e números da API mock são **fictícios**.
 
 | Método | Rota | Descrição |
 |---|---|---|
-| `POST` | `/heartbeats` | Sinal `{ userId, gameId }`. Responde `202`. |
+| `POST` | `/heartbeats` | Lote de sinais `{ heartbeats: [{ userId, gameId }] }`, de 1 a 1000 por requisição. Responde `202` com `{ accepted, rejectedGameIds }`, ou `422` se nenhum jogo do lote existir. |
+| `GET` | `/games?limit=20&after=<gameId>&search=<prefixo>` | Catálogo paginado por cursor: `{ items: [{ gameId, name }], nextCursor }`. `limit` vai de 1 a 100. |
+| `POST` | `/games` | Cadastra um jogo `{ gameId, name }`. Responde `201`, ou `409` se já existir. |
 | `GET` | `/games/ranking?limit=10` | Jogos mais jogados agora: `{ entries: [{ rank, gameId, name, players }] }`. |
 | `GET` | `/games/ranking/stream` | SSE com o top N atualizado a cada segundo. |
 | `GET` | `/games/:gameId` | Um jogo: jogadores agora, posição e pico de 24 h. |
@@ -277,7 +285,7 @@ Prefixo `/api`. Os jogos e números da API mock são **fictícios**.
 ```bash
 curl -X POST localhost:3100/api/heartbeats \
   -H 'content-type: application/json' \
-  -d '{"userId":"u9","gameId":"cs2"}'
+  -d '{"heartbeats":[{"userId":"u9","gameId":"cs2"},{"userId":"u3","gameId":"rust"}]}'
 
 curl "localhost:3100/api/games/ranking?limit=5"
 curl localhost:3100/api/games/cs2
@@ -291,15 +299,12 @@ Requisitos: Node 22+ e Yarn 1.
 
 ```bash
 yarn install
-yarn dev:api     # API mock em http://localhost:3100
+yarn infra:up    # Postgres em 5460 e Redis em 6390
+yarn dev:api     # API em http://localhost:3100
 yarn dev:web     # front em http://localhost:5173 (proxy de /api para a API)
 ```
 
-Para a implementação real, suba o Postgres e o Redis:
-
-```bash
-yarn infra:up    # Postgres em 5433 e Redis em 6380
-```
+A API precisa do Postgres e do Redis no ar. As migrações em `apps/api/db/*.sql` rodam sozinhas na primeira vez que o Postgres sobe (e carregam 10 jogos de exemplo). Se o volume do Postgres já existir de uma versão anterior, rode `docker compose down -v` para recriá-lo. Heartbeats e catálogo de jogos já são reais; o ranking ainda vem da API mock.
 
 ---
 
@@ -307,11 +312,12 @@ yarn infra:up    # Postgres em 5433 e Redis em 6380
 
 - [x] Desenho do sistema e decisões
 - [x] Estrutura de pastas e API mock com o contrato final
-- [ ] Redis: `players:{gameId}` e o repository de heartbeats
-- [ ] Job de contagem com lock e pipeline
+- [x] Redis: `players:{gameId}` e o repository de heartbeats (em lote)
+- [x] Catálogo de jogos no Postgres, em cache na memória, validando os sinais
+- [ ] Heartbeats registram o jogo em `games:active` e o job conta só os ativos (lock e pipeline)
 - [ ] Ranking `ranking:now` e endpoints de leitura
 - [ ] Stream SSE com leitura única por instância
-- [ ] Postgres: catálogo de jogos e amostras por minuto (pico de 24 h)
+- [ ] Postgres: amostras por minuto (pico de 24 h)
 - [ ] Interface React (ranking ao vivo, detalhe do jogo, simulador)
 - [ ] Teste de carga (k6) e calibragem das metas
 - [ ] Falhas induzidas (derrubar Redis e job, reiniciar instâncias)

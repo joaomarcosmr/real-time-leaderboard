@@ -1,5 +1,4 @@
 import {
-  BadRequestException,
   Body,
   Controller,
   Get,
@@ -14,7 +13,6 @@ import {
 import { interval, map, Observable, startWith } from 'rxjs';
 import { MockStore } from './mock.store';
 
-// Contrato que a API real vai respeitar. Tudo aqui é provisório e fictício.
 @Controller()
 export class MockController {
   constructor(private readonly store: MockStore) {}
@@ -22,20 +20,6 @@ export class MockController {
   @Get('health')
   health() {
     return { status: 'ok', mode: 'mock' };
-  }
-
-  /** Sinal de "estou jogando X". O jogador manda a cada ~30 s. */
-  @Post('heartbeats')
-  @HttpCode(202)
-  heartbeat(@Body() body: { userId?: string; gameId?: string }) {
-    if (!body.userId || !body.gameId) {
-      throw new BadRequestException('userId e gameId são obrigatórios');
-    }
-    if (!this.store.hasGame(body.gameId)) {
-      throw new NotFoundException(`jogo desconhecido: ${body.gameId}`);
-    }
-    this.store.heartbeat(body.userId, body.gameId);
-    return { status: 'accepted' };
   }
 
   @Get('games/ranking')
@@ -59,7 +43,6 @@ export class MockController {
     return detail;
   }
 
-  /** Simula jogadores entrando num jogo (só para testes). */
   @Post('simulator/burst')
   @HttpCode(202)
   burst(@Body() body: { gameId?: string; count?: number }) {
