@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { Observable } from 'rxjs';
 import { GamesService } from '../../games/services/games.service';
 import { GameStandingDto } from '../dtos/game-standing.dto';
 import { RankingQueryDto } from '../dtos/ranking-query.dto';
@@ -17,6 +18,10 @@ export class LeaderboardService {
 
   top(query: RankingQueryDto): RankingDto {
     return this.snapshot.top(query.limit);
+  }
+
+  stream(query: RankingQueryDto): Observable<RankingDto> {
+    return this.snapshot.watch(query.limit);
   }
 
   async game(gameId: string): Promise<GameStandingDto> {

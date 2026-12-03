@@ -1,15 +1,4 @@
-import {
-  Body,
-  Controller,
-  Get,
-  HttpCode,
-  MessageEvent,
-  NotFoundException,
-  Post,
-  Query,
-  Sse,
-} from '@nestjs/common';
-import { interval, map, Observable, startWith } from 'rxjs';
+import { Body, Controller, Get, HttpCode, NotFoundException, Post } from '@nestjs/common';
 import { MockStore } from './mock.store';
 
 @Controller()
@@ -19,15 +8,6 @@ export class MockController {
   @Get('health')
   health() {
     return { status: 'ok', mode: 'mock' };
-  }
-
-  @Sse('games/ranking/stream')
-  stream(@Query('limit') limit = '10'): Observable<MessageEvent> {
-    const size = this.parseLimit(limit);
-    return interval(1000).pipe(
-      startWith(0),
-      map(() => ({ data: { entries: this.store.ranking(size) } })),
-    );
   }
 
   @Post('simulator/burst')
@@ -40,9 +20,5 @@ export class MockController {
     const count = Math.min(Math.max(Number(body.count) || 100, 1), 100_000);
     for (let i = 0; i < count; i++) this.store.heartbeat(`sim-${gameId}-${i}`, gameId);
     return { simulated: count, gameId };
-  }
-
-  private parseLimit(limit: string): number {
-    return Math.min(Math.max(Number(limit) || 10, 1), 100);
   }
 }

@@ -1,4 +1,5 @@
-import { Controller, Get, Param, Query } from '@nestjs/common';
+import { Controller, Get, MessageEvent, Param, Query, Sse } from '@nestjs/common';
+import { map, Observable } from 'rxjs';
 import { GameParamDto } from '../dtos/game-param.dto';
 import { GameStandingDto } from '../dtos/game-standing.dto';
 import { RankingQueryDto } from '../dtos/ranking-query.dto';
@@ -12,6 +13,11 @@ export class LeaderboardController {
   @Get('ranking')
   top(@Query() query: RankingQueryDto): RankingDto {
     return this.service.top(query);
+  }
+
+  @Sse('ranking/stream')
+  stream(@Query() query: RankingQueryDto): Observable<MessageEvent> {
+    return this.service.stream(query).pipe(map((ranking) => ({ data: ranking })));
   }
 
   @Get(':gameId')
