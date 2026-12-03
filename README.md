@@ -199,6 +199,7 @@ Como o estado é efêmero e os jogadores o reconstroem com o próximo sinal, **p
 | 8 | **Postgres só para catálogo e amostras** | Postgres como fonte da verdade | O estado de presença é efêmero e se refaz sozinho. O Postgres guarda os jogos e a contagem por minuto (para o pico de 24 h e gráficos). |
 | 9 | **O job conta só os jogos ativos** (conjunto `games:active`, preenchido pelos heartbeats) | Contar todo o catálogo a cada tick | Com 150 mil jogos, contar todos a cada segundo seriam ~300 mil comandos por segundo, e a maioria dos jogos tem 0 a 10 jogadores. Só os ativos entram, e quem chega a zero sai do conjunto e do ranking. Medido com 150 mil jogos ativos ao mesmo tempo (pior caso, um jogador por jogo): ~0,7 s por passada completa, com um pico de 1,2 s. |
 | 16 | **Contar e limpar em um script Lua, em blocos de 1000 jogos, lendo `games:active` com `SSCAN`** | Comandos soltos em pipeline; `SMEMBERS` | Sem o script há uma corrida: se chega um sinal entre o `ZCARD` zerado e o `SREM`, o jogo sai do conjunto com um jogador dentro e só volta no próximo sinal. O script torna "contar e limpar" atômico. O `SSCAN` evita travar o Redis lendo 150 mil membros de uma vez. |
+| 17 | **Ranking servido de um snapshot do top 100 em memória, atualizado a cada `STREAM_INTERVAL_MS`**, usado por `GET /games/ranking`, pelo SSE e pelo detalhe dos jogos do top | Ler o Redis a cada requisição | O custo no Redis passa a depender do tempo e do número de instâncias, e não do tráfego. Medido: 3000 requisições HTTP geraram 11 `ZREVRANGE`; 200 clientes SSE conectados, 14 em 6 s. Os nomes vêm do cache de nomes, e não do Postgres. |
 | 10 | **Sem ORM: SQL direto com `pg`** | TypeORM, Prisma | Poucas tabelas e queries simples. O SQL explícito deixa visível o que cada repository faz. |
 | 11 | **Yarn workspaces (monorepo)** | Repositórios separados | Contrato e tipos próximos, uma instalação, um lugar para rodar tudo. |
 | 12 | **Sinais em lote (até 1000 por requisição) e um `ZADD` por jogo em `pipeline`** | Uma requisição por sinal | Reduz as idas ao Redis de uma por jogador para uma por jogo do lote. Um servidor de jogo manda os sinais de todos os seus jogadores de uma vez. |
@@ -212,6 +213,10 @@ Como o estado é efêmero e os jogadores o reconstroem com o próximo sinal, **p
 - **Remoção de jogos:** o refresh incremental só enxerga criações e alterações. Para remover, seria preciso um campo `deleted_at` (tombstone).
 - **Jogo muito grande:** um conjunto único com 1 milhão de membros concentra a escrita e a limpeza em um nó (veja o whiteboard 3.6).
 - **Redis Cluster:** o script de contagem acessa várias chaves `players:*`, que caem em slots diferentes. Em Cluster seria preciso agrupar por slot (hash tags) ou dividir o trabalho por nó.
+- **Frescor do ranking:** um sinal leva até `COUNT_INTERVAL_MS` para entrar na contagem e até `STREAM_INTERVAL_MS` para chegar ao snapshot, ou seja, ~2 s com os padrões.
+- **Detalhe fora do top 100:** `GET /games/:gameId` de um jogo que não está no snapshot faz um `ZSCORE` e um `ZREVRANK` no Redis por requisição. Um jogo popular fora do top 100 não é a regra, mas teria de ganhar cache.
+- **SSE:** cada cliente recebe um frame completo do top N por intervalo, serializado por conexão. Com centenas de milhares de conexões por instância, vale serializar uma vez por limite e enviar só o diff.
+- **Pico de 24 h:** o detalhe do jogo ainda não traz o pico, que depende das amostras por minuto no Postgres.
 - **Margem da contagem:** com 150 mil jogos ativos a passada leva ~0,7 s, e um pico passou de 1 s. Para ir além, dá para processar blocos em paralelo ou dividir os jogos entre instâncias.
 - **Precisão:** a contagem tem até 1 a 2 s de atraso e a janela de 60 s faz o número cair com atraso quando muita gente sai ao mesmo tempo.
 - **Um jogador em dois jogos:** conta nos dois.
@@ -278,10 +283,10 @@ Prefixo `/api`. Os jogos e números da API mock são **fictícios**.
 | `POST` | `/heartbeats` | Lote de sinais `{ heartbeats: [{ userId, gameId }] }`, de 1 a 1000 por requisição. Responde `202` com `{ accepted, rejectedGameIds }`, ou `422` se nenhum jogo do lote existir. |
 | `GET` | `/games?limit=20&after=<gameId>&search=<prefixo>` | Catálogo paginado por cursor: `{ items: [{ gameId, name }], nextCursor }`. `limit` vai de 1 a 100. |
 | `POST` | `/games` | Cadastra um jogo `{ gameId, name }`. Responde `201`, ou `409` se já existir. |
-| `GET` | `/games/ranking?limit=10` | Jogos mais jogados agora: `{ entries: [{ rank, gameId, name, players }] }`. |
-| `GET` | `/games/ranking/stream` | SSE com o top N atualizado a cada segundo. |
-| `GET` | `/games/:gameId` | Um jogo: jogadores agora, posição e pico de 24 h. |
-| `POST` | `/simulator/burst` | Simula jogadores entrando em um jogo `{ gameId, count }` (só para testes). |
+| `GET` | `/games/ranking?limit=10` | Jogos mais jogados agora: `{ entries: [{ rank, gameId, name, players }] }`. `limit` vai de 1 a 100. |
+| `GET` | `/games/ranking/stream?limit=10` | SSE com o mesmo formato, enviado a cada `STREAM_INTERVAL_MS`. |
+| `GET` | `/games/:gameId` | Um jogo: `{ gameId, name, players, rank }`. `rank` é `null` se ninguém está jogando; `404` se o jogo não existe. |
+| `POST` | `/simulator/burst` | Simulador da API mock (só para testes). Ainda não alimenta o ranking real. |
 | `GET` | `/health` | Estado do serviço. |
 
 ```bash
@@ -306,7 +311,7 @@ yarn dev:api     # API em http://localhost:3100
 yarn dev:web     # front em http://localhost:5173 (proxy de /api para a API)
 ```
 
-A API precisa do Postgres e do Redis no ar. As migrações em `apps/api/db/*.sql` rodam sozinhas na primeira vez que o Postgres sobe (e carregam 10 jogos de exemplo). Se o volume do Postgres já existir de uma versão anterior, rode `docker compose down -v` para recriá-lo. Heartbeats e catálogo de jogos já são reais; o ranking ainda vem da API mock.
+A API precisa do Postgres e do Redis no ar. As migrações em `apps/api/db/*.sql` rodam sozinhas na primeira vez que o Postgres sobe (e carregam 10 jogos de exemplo). Se o volume do Postgres já existir de uma versão anterior, rode `docker compose down -v` para recriá-lo. Heartbeats, catálogo, contagem, ranking e SSE já são reais. Do mock só restam `/health` e o simulador, que ainda não alimenta o ranking real.
 
 ---
 
@@ -317,8 +322,8 @@ A API precisa do Postgres e do Redis no ar. As migrações em `apps/api/db/*.sql
 - [x] Redis: `players:{gameId}` e o repository de heartbeats (em lote)
 - [x] Catálogo de jogos no Postgres, em cache na memória, validando os sinais
 - [x] Heartbeats registram o jogo em `games:active` e o job conta só os ativos (script Lua, lock e `SSCAN`)
-- [ ] Endpoints de leitura do `ranking:now` (top N e detalhe do jogo)
-- [ ] Stream SSE com leitura única por instância
+- [x] Endpoints de leitura do `ranking:now` (top N e detalhe do jogo), servidos de um snapshot por instância
+- [x] Stream SSE com leitura única por instância
 - [ ] Postgres: amostras por minuto (pico de 24 h)
 - [ ] Interface React (ranking ao vivo, detalhe do jogo, simulador)
 - [ ] Teste de carga (k6) e calibragem das metas
