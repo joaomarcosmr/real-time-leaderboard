@@ -5,6 +5,7 @@ import { DatabaseModule } from './infra/database/database.module';
 import { RedisModule } from './infra/redis/redis.module';
 import { GamesModule } from './modules/games/games.module';
 import { HeartbeatsModule } from './modules/heartbeats/heartbeats.module';
+import { LeaderboardModule } from './modules/leaderboard/leaderboard.module';
 import { MockModule } from './mock/mock.module';
 
 @Module({
@@ -14,6 +15,7 @@ import { MockModule } from './mock/mock.module';
     RedisModule,
     GamesModule,
     HeartbeatsModule,
+    LeaderboardModule,
     MockModule,
   ],
 })
