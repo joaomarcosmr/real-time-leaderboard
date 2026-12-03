@@ -34,6 +34,10 @@ export class RankingSnapshotService implements OnModuleInit, OnModuleDestroy {
     return RankingMapper.toRanking(this.entries, limit);
   }
 
+  find(gameId: string): RankingEntryDto | undefined {
+    return this.entries.find((entry) => entry.gameId === gameId);
+  }
+
   private async refreshSafely(): Promise<void> {
     try {
       const games = await this.repository.topGames(MAX_RANKING_SIZE);

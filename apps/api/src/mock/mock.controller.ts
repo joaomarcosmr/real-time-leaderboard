@@ -5,7 +5,6 @@ import {
   HttpCode,
   MessageEvent,
   NotFoundException,
-  Param,
   Post,
   Query,
   Sse,
@@ -29,13 +28,6 @@ export class MockController {
       startWith(0),
       map(() => ({ data: { entries: this.store.ranking(size) } })),
     );
-  }
-
-  @Get('games/:gameId')
-  game(@Param('gameId') gameId: string) {
-    const detail = this.store.detail(gameId);
-    if (!detail) throw new NotFoundException(`jogo desconhecido: ${gameId}`);
-    return detail;
   }
 
   @Post('simulator/burst')
