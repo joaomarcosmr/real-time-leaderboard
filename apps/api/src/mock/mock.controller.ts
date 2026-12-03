@@ -22,11 +22,6 @@ export class MockController {
     return { status: 'ok', mode: 'mock' };
   }
 
-  @Get('games/ranking')
-  ranking(@Query('limit') limit = '10') {
-    return { entries: this.store.ranking(this.parseLimit(limit)) };
-  }
-
   @Sse('games/ranking/stream')
   stream(@Query('limit') limit = '10'): Observable<MessageEvent> {
     const size = this.parseLimit(limit);

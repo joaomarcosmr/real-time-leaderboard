@@ -18,12 +18,17 @@ export interface CounterConfig {
   lockTtlMs: number;
 }
 
+export interface StreamConfig {
+  intervalMs: number;
+}
+
 export interface AppConfig {
   port: number;
   redis: RedisConfig;
   database: DatabaseConfig;
   catalog: CatalogConfig;
   counter: CounterConfig;
+  stream: StreamConfig;
 }
 
 export const configuration = (): AppConfig => ({
@@ -43,5 +48,8 @@ export const configuration = (): AppConfig => ({
     activeWindowMs: Number(process.env.ACTIVE_WINDOW_MS ?? 60_000),
     batchSize: Number(process.env.COUNT_BATCH_SIZE ?? 1000),
     lockTtlMs: Number(process.env.COUNT_LOCK_TTL_MS ?? 3000),
+  },
+  stream: {
+    intervalMs: Number(process.env.STREAM_INTERVAL_MS ?? 1000),
   },
 });

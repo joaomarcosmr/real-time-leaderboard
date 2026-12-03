@@ -2,6 +2,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import Redis from 'ioredis';
 import { ACTIVE_GAMES_KEY, COUNTER_LOCK_KEY, playersKey, RANKING_KEY } from '../../../infra/redis/redis-keys';
 import { REDIS_CLIENT } from '../../../infra/redis/redis.constants';
+import { RankedGame } from '../entities/ranked-game.entity';
 
 const COUNT_AND_CLEANUP = `
 local cutoff = ARGV[1]
@@ -40,6 +41,15 @@ export interface ActiveGamesPage {
 @Injectable()
 export class LeaderboardRepository {
   constructor(@Inject(REDIS_CLIENT) private readonly redis: Redis) {}
+
+  async topGames(limit: number): Promise<RankedGame[]> {
+    const raw = await this.redis.zrevrange(RANKING_KEY, 0, limit - 1, 'WITHSCORES');
+    const games: RankedGame[] = [];
+    for (let i = 0; i < raw.length; i += 2) {
+      games.push({ gameId: raw[i], players: Number(raw[i + 1]) });
+    }
+    return games;
+  }
 
   async scanActiveGames(cursor: string, count: number): Promise<ActiveGamesPage> {
     const [next, gameIds] = await this.redis.sscan(ACTIVE_GAMES_KEY, cursor, 'COUNT', count);
