@@ -9,6 +9,8 @@ import { GamesCatalogService } from './games-catalog.service';
 
 @Injectable()
 export class GamesService {
+  private readonly names = new Map<string, string>();
+
   constructor(
     private readonly repository: GamesRepository,
     private readonly catalog: GamesCatalogService,
@@ -33,5 +35,20 @@ export class GamesService {
 
   findUnknownIds(gameIds: Iterable<string>): string[] {
     return this.catalog.findUnknown(gameIds);
+  }
+
+  async namesOf(gameIds: string[]): Promise<Map<string, string>> {
+    const missing = gameIds.filter((gameId) => !this.names.has(gameId));
+    if (missing.length > 0) {
+      const games = await this.repository.findByIds(missing);
+      for (const game of games) this.names.set(game.gameId, game.name);
+    }
+
+    const found = new Map<string, string>();
+    for (const gameId of gameIds) {
+      const name = this.names.get(gameId);
+      if (name !== undefined) found.set(gameId, name);
+    }
+    return found;
   }
 }

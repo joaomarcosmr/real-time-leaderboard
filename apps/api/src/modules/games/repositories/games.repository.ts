@@ -44,6 +44,14 @@ export class GamesRepository {
     return rows.map(GameMapper.fromRow);
   }
 
+  async findByIds(gameIds: string[]): Promise<Game[]> {
+    const { rows } = await this.pool.query<GameRow>(
+      'SELECT game_id, name FROM games WHERE game_id = ANY($1::text[])',
+      [gameIds],
+    );
+    return rows.map(GameMapper.fromRow);
+  }
+
   async findIdsPage(after: GameCursor | null, limit: number, marginSeconds = 0): Promise<GameIdChange[]> {
     const { rows } = after
       ? await this.pool.query<GameIdRow>(
