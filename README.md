@@ -195,9 +195,10 @@ Como o estado é efêmero e os jogadores o reconstroem com o próximo sinal, **p
 | 4 | **Sem fila no caminho do sinal** (a API escreve direto no Redis) | BullMQ, Kafka | O `ZADD` é idempotente, barato e pode ser perdido sem dano (o próximo vem em 30 s). Uma fila só acrescentaria latência e custo. Ela voltaria se o sinal passasse a disparar efeitos que não podem se perder. |
 | 5 | **Ranking em um sorted set `ranking:now`** | Ordenar na leitura | `ZREVRANGE` entrega o top N em O(log N + N) e atende a meta de 20 ms. |
 | 6 | **SSE com leitura única por instância a cada segundo** | WebSocket, Pub/Sub, long polling | O fluxo é só servidor → cliente. Como o ranking muda a cada segundo, avisar por Pub/Sub não traz ganho, e o custo no Redis fica proporcional às instâncias. |
-| 7 | **Lock no Redis para o job de contagem** (`SET NX EX`) | Uma instância dedicada | Evita contar em dobro com várias instâncias da API, sem precisar de um processo à parte. |
+| 7 | **Lock no Redis que a mesma instância renova a cada tick** (script Lua: renova se for o dono, cria se estiver livre) | `SET NX EX` simples; uma instância dedicada | Uma instância fica como líder enquanto estiver viva, e as outras assumem quando o lock expira. Evita contar em dobro sem precisar de um processo à parte. Medido: com TTL de 2 s, a outra instância assumiu em 2,3 s depois de um `SIGKILL` na líder. |
 | 8 | **Postgres só para catálogo e amostras** | Postgres como fonte da verdade | O estado de presença é efêmero e se refaz sozinho. O Postgres guarda os jogos e a contagem por minuto (para o pico de 24 h e gráficos). |
-| 9 | **O job conta só os jogos ativos** (conjunto `games:active`, preenchido pelos heartbeats) | Contar todo o catálogo a cada tick | Com 150 mil jogos, contar todos a cada segundo seriam ~300 mil comandos por segundo, e a maioria dos jogos tem 0 a 10 jogadores. Só os ativos entram, e quem chega a zero sai do conjunto e do ranking. |
+| 9 | **O job conta só os jogos ativos** (conjunto `games:active`, preenchido pelos heartbeats) | Contar todo o catálogo a cada tick | Com 150 mil jogos, contar todos a cada segundo seriam ~300 mil comandos por segundo, e a maioria dos jogos tem 0 a 10 jogadores. Só os ativos entram, e quem chega a zero sai do conjunto e do ranking. Medido com 150 mil jogos ativos ao mesmo tempo (pior caso, um jogador por jogo): ~0,7 s por passada completa, com um pico de 1,2 s. |
+| 16 | **Contar e limpar em um script Lua, em blocos de 1000 jogos, lendo `games:active` com `SSCAN`** | Comandos soltos em pipeline; `SMEMBERS` | Sem o script há uma corrida: se chega um sinal entre o `ZCARD` zerado e o `SREM`, o jogo sai do conjunto com um jogador dentro e só volta no próximo sinal. O script torna "contar e limpar" atômico. O `SSCAN` evita travar o Redis lendo 150 mil membros de uma vez. |
 | 10 | **Sem ORM: SQL direto com `pg`** | TypeORM, Prisma | Poucas tabelas e queries simples. O SQL explícito deixa visível o que cada repository faz. |
 | 11 | **Yarn workspaces (monorepo)** | Repositórios separados | Contrato e tipos próximos, uma instalação, um lugar para rodar tudo. |
 | 12 | **Sinais em lote (até 1000 por requisição) e um `ZADD` por jogo em `pipeline`** | Uma requisição por sinal | Reduz as idas ao Redis de uma por jogador para uma por jogo do lote. Um servidor de jogo manda os sinais de todos os seus jogadores de uma vez. |
@@ -210,7 +211,8 @@ Como o estado é efêmero e os jogadores o reconstroem com o próximo sinal, **p
 - **Catálogo entre instâncias:** um jogo criado em uma instância aparece nas outras em até o intervalo de renovação (30 s). Uma invalidação por Pub/Sub encurtaria isso.
 - **Remoção de jogos:** o refresh incremental só enxerga criações e alterações. Para remover, seria preciso um campo `deleted_at` (tombstone).
 - **Jogo muito grande:** um conjunto único com 1 milhão de membros concentra a escrita e a limpeza em um nó (veja o whiteboard 3.6).
-- **Redis Cluster:** o lock e o ranking precisam estar de acordo com o particionamento de chaves.
+- **Redis Cluster:** o script de contagem acessa várias chaves `players:*`, que caem em slots diferentes. Em Cluster seria preciso agrupar por slot (hash tags) ou dividir o trabalho por nó.
+- **Margem da contagem:** com 150 mil jogos ativos a passada leva ~0,7 s, e um pico passou de 1 s. Para ir além, dá para processar blocos em paralelo ou dividir os jogos entre instâncias.
 - **Precisão:** a contagem tem até 1 a 2 s de atraso e a janela de 60 s faz o número cair com atraso quando muita gente sai ao mesmo tempo.
 - **Um jogador em dois jogos:** conta nos dois.
 
@@ -314,8 +316,8 @@ A API precisa do Postgres e do Redis no ar. As migrações em `apps/api/db/*.sql
 - [x] Estrutura de pastas e API mock com o contrato final
 - [x] Redis: `players:{gameId}` e o repository de heartbeats (em lote)
 - [x] Catálogo de jogos no Postgres, em cache na memória, validando os sinais
-- [ ] Heartbeats registram o jogo em `games:active` e o job conta só os ativos (lock e pipeline)
-- [ ] Ranking `ranking:now` e endpoints de leitura
+- [x] Heartbeats registram o jogo em `games:active` e o job conta só os ativos (script Lua, lock e `SSCAN`)
+- [ ] Endpoints de leitura do `ranking:now` (top N e detalhe do jogo)
 - [ ] Stream SSE com leitura única por instância
 - [ ] Postgres: amostras por minuto (pico de 24 h)
 - [ ] Interface React (ranking ao vivo, detalhe do jogo, simulador)
